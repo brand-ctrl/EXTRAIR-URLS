@@ -1,0 +1,160 @@
+import streamlit as st
+import requests
+import pandas as pd
+import re
+import os
+import zipfile
+import concurrent.futures
+
+# === CONFIGURAÇÃO DE INTERFACE ===
+st.set_page_config(page_title="Shopify Image Exporter", page_icon="🛍️", layout="centered")
+
+st.markdown("""
+    <style>
+    .main {background-color: #f9fafb;}
+    h1, h2, h3, h4, h5 {color: #111827; font-family: 'Inter', sans-serif;}
+    .stButton>button {
+        background-color: #2563eb;
+        color: white;
+        font-weight: 600;
+        border-radius: 8px;
+        height: 3em;
+        width: 100%;
+    }
+    .stButton>button:hover {
+        background-color: #1d4ed8;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+col1, col2 = st.columns([1, 5])
+with col1:
+    st.image("https://raw.githubusercontent.com/brand-ctrl/EXTRAIR-URLS-DE-IMAGENS-POR-COLE-O/main/logo.png", width=70)
+with col2:
+    st.title("Shopify Image Exporter")
+    st.caption("Baixe todas as imagens e links de produtos de uma coleção da sua loja Shopify.")
+
+st.divider()
+
+# === FUNÇÕES ===
+def verificar_permissoes(base_url, headers):
+    endpoints = {"Produtos": "/products.json?limit=1", "Coleções": "/custom_collections.json?limit=1"}
+    return all(requests.get(base_url + ep, headers=headers).status_code == 200 for ep in endpoints.values())
+
+def buscar_colecoes(base_url, headers):
+    colecoes = []
+    for ctype in ["custom_collections", "smart_collections"]:
+        url = f"{base_url}/{ctype}.json?limit=250"
+        while True:
+            r = requests.get(url, headers=headers)
+            if r.status_code != 200:
+                break
+            for c in r.json().get(ctype, []):
+                colecoes.append({"id": str(c["id"]), "handle": c.get("handle", ""), "title": c.get("title", "")})
+            if "link" in r.headers and "rel=\"next\"" in r.headers["link"]:
+                page_info = r.headers["link"].split("page_info=")[-1].split(">")[0]
+                url = f"{base_url}/{ctype}.json?limit=250&page_info={page_info}"
+            else:
+                break
+    return colecoes
+
+def buscar_produtos(base_url, headers, collection_id):
+    produtos, page_info = [], None
+    while True:
+        url = f"{base_url}/collections/{collection_id}/products.json?limit=250"
+        if page_info: url += f"&page_info={page_info}"
+        r = requests.get(url, headers=headers)
+        if r.status_code != 200: break
+        produtos.extend(r.json().get("products", []))
+        if "link" in r.headers and "rel=\"next\"" in r.headers["link"]:
+            page_info = r.headers["link"].split("page_info=")[-1].split(">")[0]
+        else:
+            break
+    return produtos
+
+def baixar_imagem(url, caminho):
+    try:
+        r = requests.get(url, timeout=15)
+        if r.status_code == 200:
+            with open(caminho, "wb") as f: f.write(r.content)
+    except: pass
+
+# === INTERFACE ===
+st.subheader("🔧 Configuração de Acesso")
+shop_name = st.text_input("Nome da Loja (ex: a608d7-cf)")
+access_token = st.text_input("Access Token (shpat_...)", type="password")
+collection_input = st.text_input("Coleção (ID, handle ou URL)")
+modo = st.radio("O que deseja fazer?", ["🔗 Gerar apenas CSV", "📦 Baixar imagens e gerar ZIP"])
+turbo = st.checkbox("⚡ Ativar modo turbo (multithread)", value=True) if "📦" in modo else False
+
+if st.button("▶️ Iniciar Exportação"):
+    if not shop_name or not access_token or not collection_input:
+        st.warning("Preencha todos os campos antes de continuar.")
+        st.stop()
+
+    st.info("Conectando à Shopify...")
+    api_version = "2023-10"
+    base_url = f"https://{shop_name}.myshopify.com/admin/api/{api_version}"
+    headers = {"X-Shopify-Access-Token": access_token}
+
+    if not verificar_permissoes(base_url, headers):
+        st.error("❌ Token sem permissões 'read_products' e 'read_collections'.")
+        st.stop()
+
+    colecoes = buscar_colecoes(base_url, headers)
+    collection_id = None
+    match = re.search(r'/collections/([^/?#]+)', collection_input)
+    col_in = match.group(1) if match else collection_input.strip()
+    for c in colecoes:
+        if c["id"] == col_in or c["handle"].lower() == col_in.lower():
+            collection_id = c["id"]
+            nome_colecao = c["title"]
+            break
+
+    if not collection_id:
+        st.error("Coleção não encontrada. Verifique o ID/handle e tente novamente.")
+        st.stop()
+
+    produtos = buscar_produtos(base_url, headers, collection_id)
+    if not produtos:
+        st.warning("Nenhum produto encontrado.")
+        st.stop()
+
+    st.success(f"Coleção: {nome_colecao} ({len(produtos)} produtos encontrados)")
+
+    dados, tarefas = [], []
+    os.makedirs("imagens_baixadas", exist_ok=True)
+    for p in produtos:
+        title = p.get("title", "")
+        imagens = [img["src"] for img in p.get("images", [])]
+        item = {"Título": title}
+        for i, img in enumerate(imagens):
+            item[f"Imagem {i+1}"] = img
+            if "📦" in modo:
+                pasta = os.path.join("imagens_baixadas", re.sub(r'[\\/*?:"<>|]', "_", title))
+                os.makedirs(pasta, exist_ok=True)
+                tarefas.append((img, os.path.join(pasta, f"{i+1}.jpg")))
+        dados.append(item)
+
+    if "📦" in modo:
+        st.info("Baixando imagens...")
+        if turbo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                list(ex.map(lambda x: baixar_imagem(*x), tarefas))
+        else:
+            for t in tarefas: baixar_imagem(*t)
+        zip_name = f"imagens_colecao_{collection_id}.zip"
+        with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zipf:
+            for root, _, files in os.walk("imagens_baixadas"):
+                for file in files:
+                    path = os.path.join(root, file)
+                    zipf.write(path, os.path.relpath(path, "imagens_baixadas"))
+        with open(zip_name, "rb") as f:
+            st.download_button("📥 Baixar ZIP", f, file_name=zip_name)
+
+    csv_name = f"imagens_colecao_{collection_id}.csv"
+    pd.DataFrame(dados).to_csv(csv_name, index=False, encoding="utf-8-sig")
+    with open(csv_name, "rb") as f:
+        st.download_button("📥 Baixar CSV", f, file_name=csv_name)
+
+    st.success("🎉 Exportação concluída!")
